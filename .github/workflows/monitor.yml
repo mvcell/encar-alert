@@ -1,0 +1,44 @@
+name: Encar Price & Listing Monitor
+
+on:
+  schedule:
+    # 매시 3분, 18분, 33분, 48분 (15분 간격, 정각 피크 지연 회피)
+    - cron: '3,18,33,48 * * * *'
+  workflow_dispatch: # 수동 테스트 실행 버튼 활성화
+
+permissions:
+  contents: write
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run Encar monitor script
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ENCAR_API_URL: ${{ secrets.ENCAR_API_URL }}
+        run: python monitor.py
+
+      - name: Commit updated state.json
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          git add state.json
+          if [ -n "$(git status --porcelain)" ]; then
+            git commit -m "Update state.json"
+            git push
+          else
+            echo "No changes to commit"
+          fi
