@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import requests
+from playwright.sync_api import sync_playwright
 
 # 환경변수에서 민감 정보 및 검색 URL 불러오기
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
@@ -28,20 +29,56 @@ def send_telegram(message: str):
 
 
 def fetch_encar_listings():
-    """엔카 내부 검색 API 호출"""
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
-        ),
-        "Referer": "https://www.encar.com/",
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
-    }
-    resp = requests.get(ENCAR_API_URL, headers=headers, timeout=20)
-    resp.raise_for_status()
-    data = resp.json()
+    """실제 크롬 브라우저(Playwright)로 엔카 쿠키를 먼저 받은 뒤 API 조회"""
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            headless=True,
+            args=[
+                "--disable-blink-features=AutomationControlled",
+                "--no-sandbox",
+            ],
+        )
+        context = browser.new_context(
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            locale="ko-KR",
+            timezone_id="Asia/Seoul",
+            viewport={"width": 1920, "height": 1080},
+        )
+        page = context.new_page()
+        page.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        )
+
+        try:
+            # 1) 엔카 메인 페이지에 먼저 접속해 정상 브라우저 쿠키 확보
+            page.goto("https://www.encar.com/", wait_until="domcontentloaded", timeout=30000)
+            page.wait_for_timeout(3000)
+
+            # 2) 확보된 쿠키와 크롬 환경 그대로 검색 API 주소 호출
+            response = page.goto(
+                ENCAR_API_URL,
+                referer="https://www.encar.com/",
+                wait_until="domcontentloaded",
+                timeout=30000,
+            )
+            if response is None:
+                raise RuntimeError("엔카 API 응답이 비어 있습니다.")
+
+            status = response.status
+            if status != 200:
+                raise RuntimeError(f"HTTP_{status}")
+
+            try:
+                data = response.json()
+            except Exception:
+                body_text = page.inner_text("body")
+                data = json.loads(body_text)
+        finally:
+            browser.close()
 
     if "SearchResults" not in data:
         raise ValueError("응답 JSON에 SearchResults 키가 없습니다. API URL을 다시 확인하세요.")
@@ -52,21 +89,18 @@ def fetch_encar_listings():
         if not car_id:
             continue
 
-        # Price는 만원 단위 숫자 (예: 4350 -> 4,350만원)
         raw_price = car.get("Price", 0)
         try:
             price = int(float(raw_price))
         except (TypeError, ValueError):
             price = 0
 
-        # Mileage는 km 정수
         raw_mileage = car.get("Mileage", 0)
         try:
             mileage = int(float(raw_mileage))
         except (TypeError, ValueError):
             mileage = 0
 
-        # 연식: FormYear(예: "2020") 우선, 없으면 Year(예: 202005) 사용
         form_year = str(car.get("FormYear") or "").strip()
         year_month = str(int(car["Year"])) if isinstance(car.get("Year"), (int, float)) else str(car.get("Year", ""))
         year_display = f"{form_year}년형({year_month})" if form_year and year_month else (form_year or year_month or "연식미상")
@@ -107,17 +141,23 @@ def main():
 
     try:
         current, total_count = fetch_encar_listings()
-    except requests.HTTPError as e:
-        status = e.response.status_code if e.response is not None else "알 수 없음"
-        print(f"엔카 조회 HTTP 오류 (상태코드: {status}): {e}")
-        # 403/407 차단 시 텔레그램으로 1회 경고 후 종료 (기존 state.json 보존)
-        send_telegram(f"⚠️ [엔카 알리미 오류]\n엔카 서버 접속이 차단되었거나 실패했습니다 (HTTP {status}).\n해외 IP 차단(GitHub Actions)이라면 내 PC 로컬 실행 전환이 필요합니다.")
+    except RuntimeError as e:
+        err_str = str(e)
+        if err_str.startswith("HTTP_"):
+            status = err_str.replace("HTTP_", "")
+            print(f"엔카 조회 HTTP 오류 (상태코드: {status})")
+            send_telegram(
+                f"⚠️ [엔카 알리미 오류]\n"
+                f"실제 브라우저(Playwright)로 접속했으나 차단되었습니다 (HTTP {status}).\n"
+                f"해외 서버 IP 자체 차단 가능성이 높으므로 내 PC 로컬 실행 전환이 필요합니다."
+            )
+            sys.exit(1)
+        print(f"엔카 조회 런타임 오류: {e}")
         sys.exit(1)
     except Exception as e:
         print(f"엔카 조회 중 예외 발생: {e}")
         sys.exit(1)
 
-    # 최초 실행: 기준선 저장 후 요약만 발송
     if not os.path.exists(STATE_FILE):
         with open(STATE_FILE, "w", encoding="utf-8") as f:
             json.dump(current, f, ensure_ascii=False, indent=2)
@@ -130,7 +170,6 @@ def main():
     with open(STATE_FILE, "r", encoding="utf-8") as f:
         previous = json.load(f)
 
-    # 안전장치: 이전에는 매물이 있었는데 갑자기 0대로 조회되면 일시적 오류로 간주하고 덮어쓰지 않음
     if len(previous) >= 3 and len(current) == 0 and total_count != 0:
         print("일시적 빈 응답 감지: 기존 state.json을 보호합니다.")
         return
