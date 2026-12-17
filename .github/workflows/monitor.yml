@@ -2,7 +2,7 @@ name: Encar Price & Listing Monitor
 
 on:
   schedule:
-    # 매시 3분, 18분, 33분, 48분 (15분 간격, 정각 피크 지연 회피)
+    # 매시 3분, 18분, 33분, 48분 (15분 간격)
     - cron: '3,18,33,48 * * * *'
   workflow_dispatch:
 
@@ -23,7 +23,9 @@ jobs:
           python-version: '3.12'
 
       - name: Install dependencies
-        run: pip install requests
+        run: |
+          pip install requests playwright
+          playwright install --with-deps chromium
 
       - name: Run Encar monitor script
         env:
